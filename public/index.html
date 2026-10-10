@@ -1219,7 +1219,7 @@ function renderBookmarkItems(items, wId, readOnly) {
   const linkTarget = currentUser?.link_target || '_blank';
   return items.map(b => `
     <a class="bookmark-item" href="${esc(b.url)}" target="${linkTarget}" data-bm-id="${b.id}" title="${esc(b.title)}">
-      <img src="${b.icon || '/api/favicon?url=' + encodeURIComponent(b.url)}" alt="" onload="onFaviconLoad(this, '${esc(b.title).replace(/'/g, "\\'")}')" onerror="onFaviconError(this, '${esc(b.title).replace(/'/g, "\\'")}')">
+      <img src="${b.icon || '/api/favicon?url=' + encodeURIComponent(b.url)}" alt="" data-title="${esc(b.title)}" onload="onFaviconLoad(this)" onerror="onFaviconError(this)">
       <span>${esc(b.title)}</span>
       ${readOnly ? '' : `<div class="bm-edit" onclick="event.preventDefault();event.stopPropagation();editBookmark(${wId},${b.id})">&#9998;</div>`}
     </a>
@@ -3241,9 +3241,12 @@ function toast(msg, type = '') {
 // ─── Helpers ──────────────────────────────────────────
 function esc(str) {
   if (!str) return '';
-  const d = document.createElement('div');
-  d.textContent = str;
-  return d.innerHTML;
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 const ICON_COLORS = [
@@ -3266,14 +3269,14 @@ function genIcon(title) {
   return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 42 42"><rect width="42" height="42" rx="12" fill="${color}"/><text x="21" y="${letter.length > 1 ? 27 : 28}" text-anchor="middle" fill="#fff" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-weight="700" font-size="${fontSize}">${letter}</text></svg>`)}`;
 }
 
-function onFaviconLoad(img, title) {
+function onFaviconLoad(img) {
   if (img.naturalWidth <= 18 && img.naturalHeight <= 18) {
-    img.src = genIcon(title);
+    img.src = genIcon(img.dataset.title || '');
   }
 }
 
-function onFaviconError(img, title) {
-  img.src = genIcon(title);
+function onFaviconError(img) {
+  img.src = genIcon(img.dataset.title || '');
 }
 
 // ─── View modes ──────────────────────────────────────

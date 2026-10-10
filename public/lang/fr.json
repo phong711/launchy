@@ -510,6 +510,7 @@
   "error.columnNotFound": "Colonne non trouvee",
   "error.invalidWidgetType": "Type de widget invalide",
   "error.widgetNotFound": "Widget introuvable",
+  "error.bookmarkNotFound": "Favori introuvable",
   "error.apiKeyNotConfigured": "Cle API non configuree",
   "error.unknownProvider": "Provider inconnu: {provider}",
   "error.urlRequired": "URL requise",

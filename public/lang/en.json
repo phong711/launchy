@@ -510,6 +510,7 @@
   "error.columnNotFound": "Column not found",
   "error.invalidWidgetType": "Invalid widget type",
   "error.widgetNotFound": "Widget not found",
+  "error.bookmarkNotFound": "Bookmark not found",
   "error.apiKeyNotConfigured": "API key not configured",
   "error.unknownProvider": "Unknown provider: {provider}",
   "error.urlRequired": "URL required",

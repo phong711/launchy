@@ -5,6 +5,8 @@ const jwt = require('jsonwebtoken');
 const RSSParser = require('rss-parser');
 const path = require('path');
 const fs = require('fs');
+const net = require('net');
+const dns = require('dns').promises;
 
 const app = express();
 const rssParser = new RSSParser({
@@ -209,6 +211,58 @@ function auth(req, res, next) {
   }
 }
 
+// ─── Ownership helpers (prevent IDOR) ────────────────────────────
+function ownsPage(id, userId) {
+  return !!db.prepare('SELECT 1 FROM pages WHERE id = ? AND user_id = ?').get(id, userId);
+}
+function ownsColumn(id, userId) {
+  return !!db.prepare('SELECT 1 FROM columns c JOIN pages p ON c.page_id = p.id WHERE c.id = ? AND p.user_id = ?').get(id, userId);
+}
+function ownsWidget(id, userId) {
+  return !!db.prepare('SELECT 1 FROM widgets w JOIN columns c ON w.column_id = c.id JOIN pages p ON c.page_id = p.id WHERE w.id = ? AND p.user_id = ?').get(id, userId);
+}
+function ownsBookmark(id, userId) {
+  return !!db.prepare('SELECT 1 FROM bookmarks b JOIN widgets w ON b.widget_id = w.id JOIN columns c ON w.column_id = c.id JOIN pages p ON c.page_id = p.id WHERE b.id = ? AND p.user_id = ?').get(id, userId);
+}
+
+// ─── SSRF guard for server-side fetches ──────────────────────────
+// Set ALLOW_PRIVATE_FETCH=1 to allow fetching private/LAN addresses
+// (needed if you want favicons/RSS/wallpapers from internal hosts).
+const ALLOW_PRIVATE_FETCH = /^(1|true|yes)$/i.test(process.env.ALLOW_PRIVATE_FETCH || '');
+
+function isPrivateIp(ip) {
+  if (net.isIPv4(ip)) {
+    const p = ip.split('.').map(Number);
+    if (p[0] === 0 || p[0] === 10 || p[0] === 127) return true;
+    if (p[0] === 169 && p[1] === 254) return true;           // link-local
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+    if (p[0] === 192 && p[1] === 168) return true;
+    if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true; // CGNAT
+    return false;
+  }
+  const ip6 = ip.toLowerCase();
+  if (ip6 === '::1' || ip6 === '::') return true;
+  if (ip6.startsWith('fe80') || ip6.startsWith('fc') || ip6.startsWith('fd')) return true;
+  const mapped = ip6.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) return isPrivateIp(mapped[1]);
+  return false;
+}
+
+async function assertPublicUrl(rawUrl) {
+  if (ALLOW_PRIVATE_FETCH) return;
+  let u;
+  try { u = new URL(rawUrl); } catch { throw new Error('error.invalidUrl'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('error.blockedHost');
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(host)) {
+    if (isPrivateIp(host)) throw new Error('error.blockedHost');
+    return;
+  }
+  if (/^(localhost|.*\.local|.*\.internal|.*\.lan)$/i.test(host)) throw new Error('error.blockedHost');
+  const addrs = await dns.lookup(host, { all: true });
+  if (!addrs.length || addrs.some(a => isPrivateIp(a.address))) throw new Error('error.blockedHost');
+}
+
 // ─── Auth routes ──────────────────────────────────────────────────
 app.post('/api/auth/login', (req, res) => {
   const { username, password } = req.body;
@@ -361,6 +415,7 @@ app.put('/api/auth/customization', auth, async (req, res) => {
     if (background_url.startsWith('/api/wallpaper/')) {
       // already local — keep as-is
     } else if (background_url) {
+      try { await assertPublicUrl(background_url); } catch { return res.status(400).json({ error: 'error.wallpaperFailed' }); }
       deleteUserWallpaper(req.user.id);
       try {
         const ctrl = new AbortController();
@@ -572,19 +627,22 @@ app.delete('/api/columns/:id', auth, (req, res) => {
 });
 
 app.put('/api/pages/:pageId/columns/reorder', auth, (req, res) => {
+  if (!ownsPage(req.params.pageId, req.user.id)) return res.status(404).json({ error: 'error.pageNotFound' });
   const { order } = req.body;
-  const stmt = db.prepare('UPDATE columns SET sort_order = ? WHERE id = ?');
-  db.transaction(() => { order.forEach((id, idx) => stmt.run(idx, id)); })();
+  const stmt = db.prepare('UPDATE columns SET sort_order = ? WHERE id = ? AND page_id = ?');
+  db.transaction(() => { (order || []).forEach((id, idx) => stmt.run(idx, id, req.params.pageId)); })();
   res.json({ ok: true });
 });
 
 // ─── Widgets routes ───────────────────────────────────────────────
 app.get('/api/columns/:colId/widgets', auth, (req, res) => {
+  if (!ownsColumn(req.params.colId, req.user.id)) return res.status(404).json({ error: 'error.columnNotFound' });
   const widgets = db.prepare('SELECT * FROM widgets WHERE column_id = ? ORDER BY sort_order').all(req.params.colId);
   res.json(widgets.map(w => ({ ...w, config: JSON.parse(w.config || '{}') })));
 });
 
 app.post('/api/columns/:colId/widgets', auth, (req, res) => {
+  if (!ownsColumn(req.params.colId, req.user.id)) return res.status(404).json({ error: 'error.columnNotFound' });
   const { type, title, config } = req.body;
   if (!VALID_WIDGET_TYPES.includes(type)) return res.status(400).json({ error: 'error.invalidWidgetType' });
   const maxOrder = db.prepare('SELECT MAX(sort_order) as m FROM widgets WHERE column_id = ?').get(req.params.colId);
@@ -596,14 +654,20 @@ app.post('/api/columns/:colId/widgets', auth, (req, res) => {
 
 app.put('/api/widgets/move', auth, (req, res) => {
   const { widgetId, targetColumnId, order } = req.body;
+  if (!ownsWidget(widgetId, req.user.id) || !ownsColumn(targetColumnId, req.user.id)) {
+    return res.status(404).json({ error: 'error.widgetNotFound' });
+  }
   db.prepare('UPDATE widgets SET column_id = ? WHERE id = ?').run(targetColumnId, widgetId);
-  const stmt = db.prepare('UPDATE widgets SET sort_order = ? WHERE id = ?');
-  db.transaction(() => { order.forEach((id, idx) => stmt.run(idx, id)); })();
+  const stmt = db.prepare(`UPDATE widgets SET sort_order = ? WHERE id = ? AND column_id IN (
+    SELECT c.id FROM columns c JOIN pages p ON c.page_id = p.id WHERE p.user_id = ?)`);
+  db.transaction(() => { (order || []).forEach((id, idx) => stmt.run(idx, id, req.user.id)); })();
   res.json({ ok: true });
 });
 
 app.put('/api/widgets/:id', auth, (req, res) => {
+  if (!ownsWidget(req.params.id, req.user.id)) return res.status(404).json({ error: 'error.widgetNotFound' });
   const { title, config, column_id, sort_order, height } = req.body;
+  if (column_id !== undefined && !ownsColumn(column_id, req.user.id)) return res.status(404).json({ error: 'error.columnNotFound' });
   if (title !== undefined) db.prepare('UPDATE widgets SET title = ? WHERE id = ?').run(title, req.params.id);
   if (config !== undefined) db.prepare('UPDATE widgets SET config = ? WHERE id = ?').run(JSON.stringify(config), req.params.id);
   if (column_id !== undefined) db.prepare('UPDATE widgets SET column_id = ? WHERE id = ?').run(column_id, req.params.id);
@@ -614,17 +678,20 @@ app.put('/api/widgets/:id', auth, (req, res) => {
 });
 
 app.delete('/api/widgets/:id', auth, (req, res) => {
+  if (!ownsWidget(req.params.id, req.user.id)) return res.status(404).json({ error: 'error.widgetNotFound' });
   db.prepare('DELETE FROM widgets WHERE id = ?').run(req.params.id);
   res.json({ ok: true });
 });
 
 // ─── Bookmarks routes ─────────────────────────────────────────────
 app.get('/api/widgets/:widgetId/bookmarks', auth, (req, res) => {
+  if (!ownsWidget(req.params.widgetId, req.user.id)) return res.status(404).json({ error: 'error.widgetNotFound' });
   const bookmarks = db.prepare('SELECT * FROM bookmarks WHERE widget_id = ? ORDER BY sort_order').all(req.params.widgetId);
   res.json(bookmarks);
 });
 
 app.post('/api/widgets/:widgetId/bookmarks', auth, (req, res) => {
+  if (!ownsWidget(req.params.widgetId, req.user.id)) return res.status(404).json({ error: 'error.widgetNotFound' });
   const { title, url, icon } = req.body;
   const maxOrder = db.prepare('SELECT MAX(sort_order) as m FROM bookmarks WHERE widget_id = ?').get(req.params.widgetId);
   const result = db.prepare('INSERT INTO bookmarks (widget_id, title, url, icon, sort_order) VALUES (?, ?, ?, ?, ?)')
@@ -636,20 +703,26 @@ app.post('/api/widgets/:widgetId/bookmarks', auth, (req, res) => {
 app.put('/api/bookmarks/reorder', auth, (req, res) => {
   const { order } = req.body;
   if (!order || !Array.isArray(order) || order.length === 0) return res.json({ ok: true });
-  const stmt = db.prepare('UPDATE bookmarks SET sort_order = ? WHERE id = ?');
-  db.transaction(() => { order.forEach((id, idx) => stmt.run(idx, id)); })();
+  const stmt = db.prepare(`UPDATE bookmarks SET sort_order = ? WHERE id = ? AND widget_id IN (
+    SELECT w.id FROM widgets w JOIN columns c ON w.column_id = c.id JOIN pages p ON c.page_id = p.id WHERE p.user_id = ?)`);
+  db.transaction(() => { order.forEach((id, idx) => stmt.run(idx, id, req.user.id)); })();
   res.json({ ok: true });
 });
 
 app.put('/api/bookmarks/move', auth, (req, res) => {
   const { bookmarkId, targetWidgetId, order } = req.body;
+  if (!ownsBookmark(bookmarkId, req.user.id) || !ownsWidget(targetWidgetId, req.user.id)) {
+    return res.status(404).json({ error: 'error.bookmarkNotFound' });
+  }
   db.prepare('UPDATE bookmarks SET widget_id = ? WHERE id = ?').run(targetWidgetId, bookmarkId);
-  const stmt = db.prepare('UPDATE bookmarks SET sort_order = ? WHERE id = ?');
-  db.transaction(() => { order.forEach((id, idx) => stmt.run(idx, id)); })();
+  const stmt = db.prepare(`UPDATE bookmarks SET sort_order = ? WHERE id = ? AND widget_id IN (
+    SELECT w.id FROM widgets w JOIN columns c ON w.column_id = c.id JOIN pages p ON c.page_id = p.id WHERE p.user_id = ?)`);
+  db.transaction(() => { (order || []).forEach((id, idx) => stmt.run(idx, id, req.user.id)); })();
   res.json({ ok: true });
 });
 
 app.put('/api/bookmarks/:id', auth, (req, res) => {
+  if (!ownsBookmark(req.params.id, req.user.id)) return res.status(404).json({ error: 'error.bookmarkNotFound' });
   const { title, url, icon } = req.body;
   if (title !== undefined) db.prepare('UPDATE bookmarks SET title = ? WHERE id = ?').run(title, req.params.id);
   if (url !== undefined) db.prepare('UPDATE bookmarks SET url = ? WHERE id = ?').run(url, req.params.id);
@@ -659,23 +732,27 @@ app.put('/api/bookmarks/:id', auth, (req, res) => {
 });
 
 app.delete('/api/bookmarks/:id', auth, (req, res) => {
+  if (!ownsBookmark(req.params.id, req.user.id)) return res.status(404).json({ error: 'error.bookmarkNotFound' });
   db.prepare('DELETE FROM bookmarks WHERE id = ?').run(req.params.id);
   res.json({ ok: true });
 });
 
 // ─── AI Chat ────────────────────────────────────────────────────
 app.get('/api/ai/messages/:widgetId', auth, (req, res) => {
+  if (!ownsWidget(req.params.widgetId, req.user.id)) return res.status(404).json({ error: 'error.widgetNotFound' });
   const msgs = db.prepare('SELECT role, content FROM ai_messages WHERE widget_id = ? ORDER BY id').all(req.params.widgetId);
   res.json(msgs);
 });
 
 app.delete('/api/ai/messages/:widgetId', auth, (req, res) => {
+  if (!ownsWidget(req.params.widgetId, req.user.id)) return res.status(404).json({ error: 'error.widgetNotFound' });
   db.prepare('DELETE FROM ai_messages WHERE widget_id = ?').run(req.params.widgetId);
   res.json({ ok: true });
 });
 
 app.post('/api/ai/chat', auth, async (req, res) => {
   const { widgetId, message } = req.body;
+  if (!ownsWidget(widgetId, req.user.id)) return res.status(404).json({ error: 'error.widgetNotFound' });
   const widget = db.prepare('SELECT * FROM widgets WHERE id = ?').get(widgetId);
   if (!widget) return res.status(404).json({ error: 'error.widgetNotFound' });
   const config = JSON.parse(widget.config || '{}');
@@ -795,6 +872,7 @@ function extractImage(item) {
 app.get('/api/rss', auth, async (req, res) => {
   const { url } = req.query;
   if (!url) return res.status(400).json({ error: 'error.urlRequired' });
+  try { await assertPublicUrl(url); } catch { return res.status(400).json({ error: 'error.invalidUrl' }); }
   const cached = rssCache.get(url);
   if (cached && Date.now() - cached.time < RSS_CACHE_TTL) return res.json(cached.data);
   try {
@@ -934,6 +1012,7 @@ async function fetchIconBuffer(targetUrl) {
 app.get('/api/favicon', async (req, res) => {
   const { url } = req.query;
   if (!url) return res.status(400).json({ error: 'error.urlRequired' });
+  try { await assertPublicUrl(url); } catch { return res.status(400).json({ error: 'error.invalidUrl' }); }
 
   let origin, domain;
   try {
